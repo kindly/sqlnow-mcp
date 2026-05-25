@@ -76,6 +76,25 @@ class DuckDBSession:
             "failed_attachments": list(self.failed_attachments),
         }
 
+    def create_database(self, db_name: str) -> dict[str, Any]:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        db_path = self._resolve_db_path(db_name)
+        name = db_path.stem
+        if not name or name in {".", ".."}:
+            raise DuckDBSessionError(f"Invalid database name: {db_name}")
+        if not self._is_under_root(db_path, self.data_dir):
+            raise DuckDBSessionError(f"Invalid database name: {db_name}")
+        if db_path.exists():
+            raise DuckDBSessionError(f"Database already exists: {name}")
+
+        conn = duckdb.connect(str(db_path))
+        try:
+            self._install_extensions(conn)
+        finally:
+            conn.close()
+
+        return {"name": name, "path": str(db_path)}
+
     def list_databases(self) -> list[dict[str, Any]]:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         results: list[dict[str, Any]] = []

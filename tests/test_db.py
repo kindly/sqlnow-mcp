@@ -31,6 +31,22 @@ def test_list_and_use_database(data_dir: Path) -> None:
     assert session.current_database()["name"] == "demo"
 
 
+def test_create_database(data_dir: Path) -> None:
+    session = DuckDBSession(data_dir=data_dir)
+    result = session.create_database("new_app")
+    db_path = data_dir / "new_app.db"
+
+    assert result == {"name": "new_app", "path": str(db_path)}
+    assert db_path.is_file()
+    assert session.list_databases()[0]["name"] == "new_app"
+
+    with pytest.raises(DuckDBSessionError, match="already exists"):
+        session.create_database("new_app")
+
+    with pytest.raises(DuckDBSessionError, match="Invalid database name"):
+        session.create_database("../escape")
+
+
 def test_attach_file_csv_and_parquet(data_dir: Path, session: DuckDBSession) -> None:
     csv_path = data_dir / "items.csv"
     csv_path.write_text("id,name\n1,alpha\n2,beta\n", encoding="utf-8")

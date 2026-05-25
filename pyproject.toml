@@ -35,6 +35,7 @@ module-root = ""
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
 
 [tool.pyright]
 venvPath = "."

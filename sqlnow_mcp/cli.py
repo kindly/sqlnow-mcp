@@ -8,18 +8,9 @@ from typing import Any
 
 import click
 
+from sqlnow_mcp.config import LocalConfig, create_session, default_allow_paths
 from sqlnow_mcp.db import DuckDBSession, DuckDBSessionError
-
-FORBIDDEN_ALLOW_ROOTS = {Path("/"), Path()}
-
-
-def _reject_unsafe_allow_paths(paths: tuple[Path, ...]) -> None:
-    for path in paths:
-        resolved = path.resolve()
-        if resolved in FORBIDDEN_ALLOW_ROOTS:
-            raise click.ClickException(
-                f"Refusing unsafe --allow-path {path!s} (would allow any file on disk)"
-            )
+from sqlnow_mcp.server import run_local_server
 
 
 def _session_from_ctx(ctx: click.Context) -> DuckDBSession:
@@ -40,7 +31,29 @@ def _open_database(session: DuckDBSession, db_name: str) -> dict[str, Any]:
         raise click.ClickException(str(exc)) from exc
 
 
-@click.group()
+def _make_session(
+    data_dir: Path,
+    allow_paths: tuple[Path, ...],
+    allow_external: bool,
+) -> DuckDBSession:
+    try:
+        return create_session(
+            LocalConfig(
+                data_dir=data_dir,
+                allow_paths=allow_paths,
+                allow_external=allow_external,
+            )
+        )
+    except DuckDBSessionError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@click.group(invoke_without_command=True)
+@click.option(
+    "--mode",
+    type=click.Choice(["local", "publish"], case_sensitive=False),
+    help="Run as MCP server. 'local' enables read/write session management.",
+)
 @click.option(
     "--data-dir",
     type=click.Path(file_okay=False, path_type=Path),
@@ -62,6 +75,29 @@ def _open_database(session: DuckDBSession, db_name: str) -> dict[str, Any]:
     help="Allow attach-database (Postgres, SQLite, MySQL).",
 )
 @click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="HTTP server bind address (with --mode local).",
+)
+@click.option(
+    "--port",
+    default=8000,
+    show_default=True,
+    type=int,
+    help="HTTP server port (with --mode local).",
+)
+@click.option(
+    "--transport",
+    type=click.Choice(
+        ["stdio", "http", "streamable-http", "sse"],
+        case_sensitive=False,
+    ),
+    default="stdio",
+    show_default=True,
+    help="MCP transport (with --mode local).",
+)
+@click.option(
     "--database",
     "-d",
     help="Active database name (without .db extension).",
@@ -69,20 +105,55 @@ def _open_database(session: DuckDBSession, db_name: str) -> dict[str, Any]:
 @click.pass_context
 def cli(
     ctx: click.Context,
+    mode: str | None,
     data_dir: Path,
     allow_paths: tuple[Path, ...],
     allow_external: bool,
+    host: str,
+    port: int,
+    transport: str,
     database: str | None,
 ) -> None:
-    """sqlnow-mcp — manage DuckDB sessions, attach files and databases."""
-    effective_allow_paths = allow_paths if allow_paths else (Path.home(),)
-    _reject_unsafe_allow_paths(effective_allow_paths)
-    ctx.ensure_object(dict)["session"] = DuckDBSession(
-        data_dir=data_dir,
-        allow_paths=effective_allow_paths,
-        allow_external=allow_external,
+    """sqlnow-mcp — DuckDB MCP server and dev CLI."""
+    effective_allow_paths = default_allow_paths(allow_paths)
+
+    if ctx.invoked_subcommand is None:
+        if mode is None:
+            click.echo(ctx.get_help())
+            return
+        mode_lower = mode.lower()
+        if mode_lower == "publish":
+            raise click.ClickException("Publish mode is not implemented yet")
+        if mode_lower == "local":
+            cfg = LocalConfig(
+                data_dir=data_dir,
+                allow_paths=effective_allow_paths,
+                allow_external=allow_external,
+                host=host,
+                port=port,
+                transport=transport.lower(),  # type: ignore[arg-type]
+            )
+            run_local_server(cfg)
+            return
+        raise click.ClickException(f"Unknown mode: {mode}")
+
+    ctx.ensure_object(dict)["session"] = _make_session(
+        data_dir, effective_allow_paths, allow_external
     )
     ctx.ensure_object(dict)["database"] = database
+
+
+@cli.command("create-database")
+@click.argument("name")
+@click.pass_context
+def create_database_cmd(ctx: click.Context, name: str) -> None:
+    """Create a new empty DuckDB database in data-dir."""
+    session = _session_from_ctx(ctx)
+    try:
+        result = session.create_database(name)
+    except DuckDBSessionError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, indent=2))
 
 
 @cli.command("list-databases")
@@ -123,6 +194,7 @@ def current(ctx: click.Context) -> None:
 @click.option("--name", help="Table/view name (default: file stem).")
 @click.option(
     "--mode",
+    "attach_mode",
     type=click.Choice(["view", "load"], case_sensitive=False),
     default="view",
     show_default=True,
@@ -132,14 +204,16 @@ def attach_file_cmd(
     ctx: click.Context,
     path: Path,
     name: str | None,
-    mode: str,
+    attach_mode: str,
 ) -> None:
     """Attach a CSV or Parquet file as a view or table."""
     session = _session_from_ctx(ctx)
     db = _require_database(ctx)
     _open_database(session, db)
     try:
-        result = session.attach_file(str(path), name=name, mode=mode.lower())  # type: ignore[arg-type]
+        result = session.attach_file(
+            str(path), name=name, mode=attach_mode.lower()  # type: ignore[arg-type]
+        )
     except DuckDBSessionError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(json.dumps(result, indent=2))

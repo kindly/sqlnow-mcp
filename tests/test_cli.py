@@ -17,6 +17,21 @@ def test_list_databases(tmp_path: Path) -> None:
     assert "a" in result.output
 
 
+def test_create_database(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    runner = CliRunner()
+
+    result = runner.invoke(cli, ["--data-dir", str(data_dir), "create-database", "mydb"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["name"] == "mydb"
+    assert (data_dir / "mydb.db").is_file()
+
+    result = runner.invoke(cli, ["--data-dir", str(data_dir), "create-database", "mydb"])
+    assert result.exit_code != 0
+    assert "already exists" in result.output
+
+
 def test_attach_file_and_query_csv(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
