@@ -8,3 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Table UI build
+ui/node_modules/
+ui/dist/

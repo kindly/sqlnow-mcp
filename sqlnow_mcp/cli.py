@@ -342,6 +342,11 @@ def query(ctx: click.Context, sql: str, output: Path | None, limit: int) -> None
     db = _require_database(ctx)
     _open_database(session, db)
     try:
+        if DuckDBSession._is_mutating_sql(sql):
+            result = session.run_mutating_query(sql)
+            click.echo(result["message"])
+            return
+
         result = session.run_query(sql, limit=limit)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc

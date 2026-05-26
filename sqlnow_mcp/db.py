@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,9 @@ import duckdb
 
 AttachMode = Literal["view", "load"]
 DbType = Literal["POSTGRES", "SQLITE", "MYSQL"]
+
+MAX_ROWS = 100_000
+BACKGROUND_CHUNK_ROWS = 2_000
 
 
 class DuckDBSessionError(Exception):
@@ -36,6 +40,8 @@ class DuckDBSession:
         self.active_db: Path | None = None
         self.attachments: list[dict[str, Any]] = []
         self.failed_attachments: list[dict[str, Any]] = []
+        self._query_view_ids: list[str] = []
+        self._query_meta: dict[str, dict[str, Any]] = {}
 
     def use_memory(self) -> None:
         self._close_connection()
@@ -186,20 +192,101 @@ class DuckDBSession:
         conn.execute(f"DROP TABLE IF EXISTS {quoted}")
         return {"name": name, "detached": True, "type": "file"}
 
-    def run_query(self, sql: str, limit: int = 500) -> dict[str, list[Any]]:
+    def run_mutating_query(self, sql: str) -> dict[str, Any]:
         conn = self._require_conn()
-        if self._is_mutating_sql(sql):
-            conn.execute(sql)
-            return {"headers": [], "rows": []}
+        result = conn.execute(sql.strip().rstrip(";"))
+        return self._format_execution_result(result)
 
+    def run_query(self, sql: str, limit: int = 500) -> dict[str, Any]:
+        if self._is_mutating_sql(sql):
+            return self.run_mutating_query(sql)
+
+        conn = self._require_conn()
         result = conn.execute(sql)
         if not result.description:
-            return {"headers": [], "rows": []}
+            return {"headers": [], "rows": [], "types": []}
         headers = [col[0] for col in result.description]
+        types = [str(col[1]) for col in result.description]
         rows: list[list[str]] = []
         for row in result.fetchmany(limit):
             rows.append([self._stringify_value(v) for v in row])
-        return {"headers": headers, "rows": rows}
+        return {"headers": headers, "rows": rows, "types": types}
+
+    def run_select_query(self, sql: str, limit: int = 500) -> dict[str, Any]:
+        """Create a TEMP VIEW for the SELECT and return the first page for the table UI."""
+        if self._is_mutating_sql(sql):
+            raise DuckDBSessionError(
+                "run_select_query requires a SELECT statement; use run_query for DDL/DML"
+            )
+
+        conn = self._require_conn()
+        query_id = self._new_query_id()
+        view_name = self._query_view_name(query_id)
+        stripped = sql.strip().rstrip(";")
+        conn.execute(f"CREATE OR REPLACE TEMP VIEW {view_name} AS ({stripped})")
+        self._query_view_ids.append(query_id)
+
+        total_rows = self._count_query_rows(query_id)
+        self._query_meta.setdefault(query_id, {})["total_rows"] = total_rows
+
+        page_limit = min(int(limit), MAX_ROWS)
+        page = self._fetch_query_page(query_id, offset=0, limit=page_limit)
+        has_more = page["has_more"]
+        return {
+            "query_id": query_id,
+            "columns": page["columns"],
+            "types": page["types"],
+            "rows": page["rows"],
+            "offset": 0,
+            "total_rows": total_rows,
+            "row_cap": MAX_ROWS,
+            "has_more": has_more,
+            "loading": has_more,
+            "complete": not has_more,
+            "capped": False,
+        }
+
+    def fetch_table_page(
+        self, query_id: str, offset: int, limit: int = BACKGROUND_CHUNK_ROWS
+    ) -> dict[str, Any]:
+        if query_id not in self._query_view_ids:
+            raise DuckDBSessionError(f"Unknown query_id: {query_id}")
+
+        offset = int(offset)
+        if offset >= MAX_ROWS:
+            meta = self._query_meta[query_id]
+            return {
+                "query_id": query_id,
+                "columns": meta["columns"],
+                "types": meta["types"],
+                "rows": [],
+                "offset": offset,
+                "total_rows": meta.get("total_rows"),
+                "row_cap": MAX_ROWS,
+                "has_more": False,
+                "complete": True,
+                "capped": True,
+            }
+
+        page_limit = min(int(limit), MAX_ROWS - offset, BACKGROUND_CHUNK_ROWS)
+        page = self._fetch_query_page(query_id, offset=offset, limit=page_limit)
+        loaded = offset + len(page["rows"])
+        capped = loaded >= MAX_ROWS and page["has_more"]
+        if capped:
+            page["has_more"] = False
+        meta = self._query_meta.get(query_id, {})
+        return {
+            "query_id": query_id,
+            "columns": page["columns"],
+            "types": page["types"],
+            "rows": page["rows"],
+            "offset": offset,
+            "total_rows": meta.get("total_rows"),
+            "row_cap": MAX_ROWS,
+            "has_more": page["has_more"],
+            "complete": not page["has_more"],
+            "capped": capped,
+        }
 
     def list_tables(self) -> list[dict[str, Any]]:
         return self._list_tables()
@@ -253,6 +340,68 @@ class DuckDBSession:
         rows = [dict(zip(result["headers"], row, strict=True)) for row in result["rows"]]
         return {"table": table_name, "column": column_name, "rows": rows}
 
+    def _format_execution_result(self, result: Any) -> dict[str, Any]:
+        if not result.description:
+            return {"ok": True, "message": "Statement executed successfully."}
+
+        headers = [col[0] for col in result.description]
+        record_rows = [
+            dict(
+                zip(
+                    headers,
+                    [self._stringify_value(v) for v in row],
+                    strict=True,
+                )
+            )
+            for row in result.fetchall()
+        ]
+
+        if not record_rows:
+            return {"ok": True, "message": "Statement executed successfully."}
+
+        if len(headers) == 1 and len(record_rows) == 1:
+            column = headers[0]
+            value = record_rows[0][column]
+            if column.lower() == "count" and value.isdigit():
+                count = int(value)
+                return {
+                    "ok": True,
+                    "message": f"{count:,} row(s) affected.",
+                    "rows_affected": count,
+                }
+            if column.lower() == "success":
+                return {
+                    "ok": True,
+                    "message": "Statement executed successfully.",
+                }
+
+        if len(record_rows) == 1 and len(headers) <= 8:
+            parts = [f"{column}: {record_rows[0][column]}" for column in headers]
+            return {
+                "ok": True,
+                "message": "; ".join(parts),
+                "columns": headers,
+                "rows": record_rows,
+            }
+
+        if len(headers) <= 12 and len(record_rows) <= 20:
+            lines = ["\t".join(headers)]
+            for row in record_rows:
+                lines.append("\t".join(row[column] for column in headers))
+            return {
+                "ok": True,
+                "message": "\n".join(lines),
+                "columns": headers,
+                "rows": record_rows,
+            }
+
+        return {
+            "ok": True,
+            "message": f"Statement returned {len(record_rows):,} row(s).",
+            "columns": headers,
+            "rows": record_rows,
+        }
+
     @staticmethod
     def _is_mutating_sql(sql: str) -> bool:
         stripped = sql.strip().rstrip(";")
@@ -283,6 +432,74 @@ class DuckDBSession:
         if self.conn is not None:
             self.conn.close()
             self.conn = None
+        self._query_view_ids = []
+        self._query_meta = {}
+
+    @staticmethod
+    def _new_query_id() -> str:
+        return secrets.token_hex(6)
+
+    def _query_view_name(self, query_id: str) -> str:
+        return f"__sqlnow_q_{query_id}"
+
+    def _count_query_rows(self, query_id: str) -> int:
+        conn = self._require_conn()
+        quoted = self._quote_ident(self._query_view_name(query_id))
+        row = conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()
+        if row is None:
+            raise DuckDBSessionError(f"Could not count rows for query: {query_id}")
+        return int(row[0])
+
+    def _fetch_query_page(
+        self, query_id: str, offset: int, limit: int
+    ) -> dict[str, Any]:
+        conn = self._require_conn()
+        view_name = self._query_view_name(query_id)
+        quoted = self._quote_ident(view_name)
+        result = conn.execute(
+            f"SELECT * FROM {quoted} LIMIT {int(limit)} OFFSET {int(offset)}"
+        )
+        if not result.description:
+            meta = self._query_meta.get(query_id, {})
+            return {
+                "columns": meta.get("columns", []),
+                "types": meta.get("types", []),
+                "rows": [],
+                "has_more": False,
+            }
+
+        columns = [col[0] for col in result.description]
+        types = [str(col[1]) for col in result.description]
+        meta = self._query_meta.setdefault(query_id, {})
+        meta["columns"] = columns
+        meta["types"] = types
+
+        record_rows: list[dict[str, str]] = []
+        for row in result.fetchall():
+            record_rows.append(
+                dict(
+                    zip(
+                        columns,
+                        [self._stringify_value(v) for v in row],
+                        strict=True,
+                    )
+                )
+            )
+
+        next_offset = offset + len(record_rows)
+        if len(record_rows) < limit or next_offset >= MAX_ROWS:
+            has_more = False
+        else:
+            peek = conn.execute(
+                f"SELECT 1 FROM {quoted} LIMIT 1 OFFSET {next_offset}"
+            ).fetchone()
+            has_more = peek is not None
+        return {
+            "columns": columns,
+            "types": types,
+            "rows": record_rows,
+            "has_more": has_more,
+        }
 
     def _resolve_db_path(self, db_name: str) -> Path:
         name = db_name.removesuffix(".db")

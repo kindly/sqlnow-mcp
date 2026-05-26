@@ -89,6 +89,14 @@ def test_sidecar_round_trip(data_dir: Path) -> None:
     assert info["failed_attachments"][0]["name"] == "missing_pg"
 
 
+def test_run_mutating_query_insert(session: DuckDBSession) -> None:
+    session.run_mutating_query("CREATE TABLE nums (n INTEGER)")
+    result = session.run_mutating_query("INSERT INTO nums VALUES (1), (2), (3)")
+    assert result["ok"] is True
+    assert result["rows_affected"] == 3
+    assert "3 row" in result["message"]
+
+
 def test_run_query_limit(session: DuckDBSession) -> None:
     session.run_query("CREATE TABLE nums AS SELECT * FROM range(10)")
     result = session.run_query("SELECT * FROM nums ORDER BY 1", limit=3)
@@ -163,3 +171,14 @@ def test_attach_file_json_jsonl_xlsx(data_dir: Path, session: DuckDBSession) -> 
     ).close()
     session.attach_file(str(xlsx_path), name="sheet", mode="view")
     assert any(t["name"] == "sheet" for t in session.list_tables())
+
+
+def test_timestamptz_columns(session: DuckDBSession) -> None:
+    session.run_query(
+        "CREATE TABLE ts AS SELECT TIMESTAMPTZ '2020-01-01 12:00:00+00' AS tstz"
+    )
+    result = session.run_query("SELECT * FROM ts")
+    assert result["rows"] == [["2020-01-01 12:00:00+00:00"]]
+
+    page = session.run_select_query("SELECT * FROM ts")
+    assert page["rows"] == [{"tstz": "2020-01-01 12:00:00+00:00"}]
