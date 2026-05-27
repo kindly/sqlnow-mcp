@@ -234,6 +234,7 @@ class DuckDBSession:
         has_more = page["has_more"]
         return {
             "query_id": query_id,
+            "sql": stripped,
             "columns": page["columns"],
             "types": page["types"],
             "rows": page["rows"],
@@ -296,9 +297,11 @@ class DuckDBSession:
 
     def sample_table(self, table_name: str, n: int = 10) -> dict[str, Any]:
         quoted = self._quote_table_ref(table_name)
-        result = self.run_query(f"SELECT * FROM {quoted} LIMIT {int(n)}")
+        sql = f"SELECT * FROM {quoted} LIMIT {int(n)}"
+        result = self.run_query(sql, limit=int(n))
         return {
             "table": table_name,
+            "sql": sql,
             "rows": [dict(zip(result["headers"], row, strict=True)) for row in result["rows"]],
         }
 
@@ -338,7 +341,12 @@ class DuckDBSession:
         )
         result = self.run_query(sql, limit=limit)
         rows = [dict(zip(result["headers"], row, strict=True)) for row in result["rows"]]
-        return {"table": table_name, "column": column_name, "rows": rows}
+        return {
+            "table": table_name,
+            "column": column_name,
+            "sql": sql,
+            "rows": rows,
+        }
 
     def _format_execution_result(self, result: Any) -> dict[str, Any]:
         if not result.description:
