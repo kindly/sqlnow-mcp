@@ -8,9 +8,10 @@ from typing import Any
 
 import click
 
-from sqlnow_mcp.config import LocalConfig, create_session, default_allow_paths
+from sqlnow_mcp.config import LocalConfig, PublishConfig, create_session, default_allow_paths
 from sqlnow_mcp.db import DuckDBSession, DuckDBSessionError
-from sqlnow_mcp.server import run_local_server
+from sqlnow_mcp.metadata import build_metadata_template, generate_stats, write_stats
+from sqlnow_mcp.server import run_local_server, run_publish_server
 
 
 def _session_from_ctx(ctx: click.Context) -> DuckDBSession:
@@ -52,40 +53,40 @@ def _make_session(
 @click.option(
     "--mode",
     type=click.Choice(["local", "publish"], case_sensitive=False),
-    help="Run as MCP server. 'local' enables read/write session management.",
+    help="Run as MCP server: 'local' (read/write, data directory) or 'publish' (read-only, metadata).",
 )
 @click.option(
     "--data-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=".",
     show_default=True,
-    help="Directory containing .db files and attachable data files.",
+    help="Data directory for local mode and dev subcommands (not used by publish startup).",
 )
 @click.option(
     "--allow-path",
     "allow_paths",
     multiple=True,
     type=click.Path(path_type=Path),
-    help="Extra directory allowed for attach-file (repeatable; default: home directory).",
+    help="Extra directory allowed for attach-file in local mode (repeatable; default: home).",
 )
 @click.option(
     "--allow-external/--no-allow-external",
     default=True,
     show_default=True,
-    help="Allow attach-database (Postgres, SQLite, MySQL).",
+    help="Allow attach-database in local mode (Postgres, SQLite, MySQL).",
 )
 @click.option(
     "--host",
     default="127.0.0.1",
     show_default=True,
-    help="HTTP server bind address (with --mode local).",
+    help="Bind address for HTTP transports (local and publish).",
 )
 @click.option(
     "--port",
     default=8000,
     show_default=True,
     type=int,
-    help="HTTP server port (with --mode local).",
+    help="Port for HTTP transports (local and publish).",
 )
 @click.option(
     "--transport",
@@ -95,12 +96,61 @@ def _make_session(
     ),
     default="stdio",
     show_default=True,
-    help="MCP transport (with --mode local).",
+    help="MCP transport for local and publish (stdio spawns process; others listen on --host/--port).",
 )
 @click.option(
     "--database",
     "-d",
     help="Active database name (without .db extension).",
+)
+@click.option(
+    "--db",
+    "publish_db",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="DuckDB file for publish mode.",
+)
+@click.option(
+    "--metadata",
+    "metadata_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="metadata.yaml for publish mode.",
+)
+@click.option(
+    "--stats",
+    "stats_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Precomputed stats.json for publish mode.",
+)
+@click.option(
+    "--strict-metadata/--no-strict-metadata",
+    default=False,
+    show_default=True,
+    help="Fail publish startup on metadata/DB mismatches.",
+)
+@click.option(
+    "--query-timeout",
+    type=float,
+    default=10.0,
+    show_default=True,
+    help="Per-query timeout in seconds (publish mode).",
+)
+@click.option(
+    "--memory-limit",
+    default="50%",
+    show_default=True,
+    help="DuckDB memory_limit for publish mode (e.g. 50%%, 2GiB).",
+)
+@click.option(
+    "--threads",
+    type=int,
+    default=1,
+    show_default=True,
+    help="DuckDB worker threads for publish mode.",
+)
+@click.option(
+    "--max-temp-directory-size",
+    default=None,
+    help="Cap DuckDB temp spill size for publish mode (e.g. 10GiB).",
 )
 @click.pass_context
 def cli(
@@ -113,6 +163,14 @@ def cli(
     port: int,
     transport: str,
     database: str | None,
+    publish_db: Path | None,
+    metadata_path: Path | None,
+    stats_path: Path | None,
+    strict_metadata: bool,
+    query_timeout: float,
+    memory_limit: str,
+    threads: int,
+    max_temp_directory_size: str | None,
 ) -> None:
     """sqlnow-mcp — DuckDB MCP server and dev CLI."""
     effective_allow_paths = default_allow_paths(allow_paths)
@@ -123,7 +181,28 @@ def cli(
             return
         mode_lower = mode.lower()
         if mode_lower == "publish":
-            raise click.ClickException("Publish mode is not implemented yet")
+            if publish_db is None:
+                raise click.ClickException("Publish mode requires --db")
+            if metadata_path is None:
+                raise click.ClickException("Publish mode requires --metadata")
+            cfg = PublishConfig(
+                db_path=publish_db,
+                metadata_path=metadata_path,
+                stats_path=stats_path,
+                host=host,
+                port=port,
+                transport=transport.lower(),  # type: ignore[arg-type]
+                strict_metadata=strict_metadata,
+                query_timeout_sec=query_timeout,
+                memory_limit=memory_limit,
+                threads=threads,
+                max_temp_directory_size=max_temp_directory_size,
+            )
+            try:
+                run_publish_server(cfg)
+            except DuckDBSessionError as exc:
+                raise click.ClickException(str(exc)) from exc
+            return
         if mode_lower == "local":
             cfg = LocalConfig(
                 data_dir=data_dir,
@@ -364,6 +443,98 @@ def query(ctx: click.Context, sql: str, output: Path | None, limit: int) -> None
             writer.writerow(result["headers"])
         writer.writerows(result["rows"])
     click.echo(f"Wrote {len(result['rows'])} rows to {output}")
+
+
+@cli.command("generate-metadata")
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(path_type=Path),
+    help="Write metadata.yaml to this path (default: stdout).",
+)
+@click.option("--title", help="Dataset title (default: derived from database name).")
+@click.option(
+    "--include-attached/--no-include-attached",
+    default=False,
+    show_default=True,
+    help="Include tables from attached databases (default: native tables only).",
+)
+@click.pass_context
+def generate_metadata_cmd(
+    ctx: click.Context,
+    output: Path | None,
+    title: str | None,
+    include_attached: bool,
+) -> None:
+    """Generate a starter metadata.yaml from the active database schema."""
+    session = _session_from_ctx(ctx)
+    db = _require_database(ctx)
+    _open_database(session, db)
+    try:
+        text = build_metadata_template(
+            session,
+            title=title,
+            include_attached=include_attached,
+        )
+    except (DuckDBSessionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if output is None:
+        click.echo(text, nl=False)
+        if not text.endswith("\n"):
+            click.echo()
+        return
+
+    output.write_text(text, encoding="utf-8")
+    click.echo(f"Wrote metadata template to {output}")
+
+
+@cli.command("generate-stats")
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(path_type=Path),
+    help="Write stats.json to this path (default: stdout).",
+)
+@click.option(
+    "--sample-threshold",
+    default=100_000,
+    show_default=True,
+    type=int,
+    help="Row count above which SUMMARIZE uses Bernoulli sampling.",
+)
+@click.option(
+    "--include-attached/--no-include-attached",
+    default=False,
+    show_default=True,
+    help="Profile tables from attached databases (default: native tables only).",
+)
+@click.pass_context
+def generate_stats_cmd(
+    ctx: click.Context,
+    output: Path | None,
+    sample_threshold: int,
+    include_attached: bool,
+) -> None:
+    """Generate stats.json with SUMMARIZE profiles for publish mode."""
+    session = _session_from_ctx(ctx)
+    db = _require_database(ctx)
+    _open_database(session, db)
+    try:
+        stats = generate_stats(
+            session,
+            sample_threshold=sample_threshold,
+            include_attached=include_attached,
+        )
+    except (DuckDBSessionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if output is None:
+        click.echo(json.dumps(stats.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    write_stats(output, stats)
+    click.echo(f"Wrote stats for {len(stats.tables)} table(s) to {output}")
 
 
 def main() -> None:

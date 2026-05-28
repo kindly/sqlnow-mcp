@@ -24,7 +24,14 @@ uvx sqlnow-mcp --mode local --data-dir ~/mydata
 
 ## MCP server
 
-Start the server in **local** mode. This is the only mode implemented today; publish mode is planned but not yet available.
+Two modes are available:
+
+- **local** — read/write; point at a data directory, switch databases, attach files and external connections.
+- **publish** — read-only; single database with curated `metadata.yaml` (and optional `stats.json`) for sharing a branded dataset.
+
+Transport (`stdio`, HTTP) works the same in both modes.
+
+### Local mode
 
 ```bash
 sqlnow-mcp --mode local --data-dir ~/mydata
@@ -32,22 +39,102 @@ sqlnow-mcp --mode local --data-dir ~/mydata
 
 `--data-dir` is the working directory for `.db` files and attachable data. Session state (active database, attached sources) persists for the lifetime of the server process.
 
+### Publish mode
+
+```bash
+sqlnow-mcp --mode publish \
+  --db ~/datasets/gemlive.db \
+  --metadata ~/datasets/metadata.yaml \
+  --stats ~/datasets/stats.json
+```
+
+`--stats` is optional. The server name and instructions come from metadata (`short_name`, `welcome`, `example_questions`, etc.). Queries are SELECT-only with a default 10s timeout, 50% memory limit, and 1 DuckDB thread (all overridable).
+
+**stdio (Claude Desktop):**
+
+```json
+{
+  "mcpServers": {
+    "gem-data": {
+      "command": "uvx",
+      "args": [
+        "sqlnow-mcp", "--mode", "publish",
+        "--db", "/path/to/gemlive.db",
+        "--metadata", "/path/to/metadata.yaml"
+      ]
+    }
+  }
+}
+```
+
+**HTTP:**
+
+```bash
+sqlnow-mcp --mode publish \
+  --db ~/datasets/gemlive.db \
+  --metadata ~/datasets/metadata.yaml \
+  --transport streamable-http \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+```json
+{
+  "mcpServers": {
+    "gem-data": {
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+Publish workflow: call `database_info()` first, then `list_tables` / `describe_table` (with metadata descriptions), then `run_query_json` or `run_query`. Publish mode exposes only native tables in the database file — attached databases (sidecar) are not supported.
+
+Generate a starter metadata file from a local database:
+
+```bash
+sqlnow-mcp --data-dir ./data -d demo generate-metadata -o metadata.yaml
+sqlnow-mcp --data-dir ./data -d demo generate-stats -o stats.json
+```
+
+By default both commands include only native tables, not tables from attached databases.
+
 ### Options
+
+**Shared (local and publish server startup):**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--transport` | `stdio` | MCP transport: `stdio`, `http`, `streamable-http`, or `sse` |
+| `--host` | `127.0.0.1` | Bind address when using an HTTP transport |
+| `--port` | `8000` | Port when using an HTTP transport |
+
+**Local mode only:**
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--data-dir` | `.` | Directory containing DuckDB `.db` files |
 | `--allow-path` | `$HOME` | Extra directories allowed for `attach_file` (repeatable) |
 | `--allow-external` / `--no-allow-external` | on | Allow attaching Postgres, SQLite, and MySQL databases |
-| `--transport` | `stdio` | MCP transport: `stdio`, `http`, `streamable-http`, or `sse` |
-| `--host` | `127.0.0.1` | Bind address when using an HTTP transport |
-| `--port` | `8000` | Port when using an HTTP transport |
+
+**Publish mode only:**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--db` | — | DuckDB file (required) |
+| `--metadata` | — | `metadata.yaml` (required) |
+| `--stats` | — | Precomputed `stats.json` (optional) |
+| `--strict-metadata` | off | Fail startup on metadata/DB mismatches |
+| `--query-timeout` | `10` | Per-query timeout in seconds |
+| `--memory-limit` | `50%` | DuckDB `memory_limit` (percentage or absolute, e.g. `2GiB`) |
+| `--threads` | `1` | DuckDB worker threads |
+| `--max-temp-directory-size` | — | Cap disk spill for large queries (e.g. `10GiB`) |
 
 For security, `--allow-path /` is rejected (it would allow reading any file on disk).
 
 ### stdio (default)
 
-Best for editor integration. The host spawns the process and talks over stdin/stdout.
+Best for editor integration. The host spawns the process and talks over stdin/stdout. Works for both `--mode local` and `--mode publish`.
 
 **Cursor** — add to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
 
@@ -107,7 +194,7 @@ Restart the host after changing MCP config.
 
 ### HTTP
 
-Run the server as a local HTTP service, then point the host at a URL instead of spawning a command:
+Run the server as a local HTTP service, then point the host at a URL instead of spawning a command. Works for both `--mode local` and `--mode publish`.
 
 ```bash
 sqlnow-mcp --mode local \
@@ -157,6 +244,8 @@ The same entry point also provides subcommands for testing without an MCP host:
 sqlnow-mcp --data-dir ./data create-database demo
 sqlnow-mcp --data-dir ./data -d demo attach-file ./samples/events.csv
 sqlnow-mcp --data-dir ./data -d demo list-tables
+sqlnow-mcp --data-dir ./data -d demo generate-metadata -o metadata.yaml
+sqlnow-mcp --data-dir ./data -d demo generate-stats -o stats.json
 sqlnow-mcp --data-dir ./data -d demo query "SELECT * FROM events LIMIT 10"
 ```
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import threading
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -26,6 +27,9 @@ class DuckDBSession:
         data_dir: Path,
         allow_paths: list[Path] | tuple[Path, ...] = (),
         allow_external: bool = False,
+        *,
+        read_only: bool = False,
+        query_timeout_sec: float | None = None,
     ) -> None:
         self.data_dir = data_dir.resolve()
         resolved_allow = tuple(p.resolve() for p in allow_paths)
@@ -36,6 +40,9 @@ class DuckDBSession:
                 )
         self.allow_paths = resolved_allow
         self.allow_external = allow_external
+        self.read_only = read_only
+        self.query_timeout_sec = query_timeout_sec
+        self.native_tables_only = False
         self.conn: duckdb.DuckDBPyConnection | None = None
         self.active_db: Path | None = None
         self.attachments: list[dict[str, Any]] = []
@@ -80,6 +87,42 @@ class DuckDBSession:
             "tables": self._list_table_names(),
             "attachments": list(self.attachments),
             "failed_attachments": list(self.failed_attachments),
+        }
+
+    def open_publish_database(
+        self,
+        db_path: Path,
+        *,
+        memory_limit: str,
+        threads: int,
+        max_temp_directory_size: str | None = None,
+    ) -> dict[str, Any]:
+        resolved = db_path.resolve()
+        if not resolved.exists():
+            raise DuckDBSessionError(f"Database not found: {resolved}")
+
+        self._close_connection()
+        self.conn = duckdb.connect(str(resolved), read_only=True)
+        self._install_extensions(self.conn)
+        self.active_db = resolved
+        self.attachments = []
+        self.failed_attachments = []
+        self.native_tables_only = True
+
+        self._reject_publish_attachments(resolved)
+
+        escaped_memory = self._escape_sql_string(memory_limit)
+        self._run_sql(f"SET memory_limit = '{escaped_memory}'")
+        self._run_sql(f"SET threads = {int(threads)}")
+        if max_temp_directory_size:
+            escaped_temp = self._escape_sql_string(max_temp_directory_size)
+            self._run_sql(f"SET max_temp_directory_size = '{escaped_temp}'")
+
+        return {
+            "name": resolved.stem,
+            "path": str(resolved),
+            "tables": self._list_table_names(native_only=True),
+            "read_only": True,
         }
 
     def create_database(self, db_name: str) -> dict[str, Any]:
@@ -193,16 +236,14 @@ class DuckDBSession:
         return {"name": name, "detached": True, "type": "file"}
 
     def run_mutating_query(self, sql: str) -> dict[str, Any]:
-        conn = self._require_conn()
-        result = conn.execute(sql.strip().rstrip(";"))
+        result = self._run_sql(sql.strip().rstrip(";"))
         return self._format_execution_result(result)
 
     def run_query(self, sql: str, limit: int = 500) -> dict[str, Any]:
         if self._is_mutating_sql(sql):
             return self.run_mutating_query(sql)
 
-        conn = self._require_conn()
-        result = conn.execute(sql)
+        result = self._run_sql(sql)
         if not result.description:
             return {"headers": [], "rows": [], "types": []}
         headers = [col[0] for col in result.description]
@@ -219,11 +260,10 @@ class DuckDBSession:
                 "run_select_query requires a SELECT statement; use run_query for DDL/DML"
             )
 
-        conn = self._require_conn()
         query_id = self._new_query_id()
         view_name = self._query_view_name(query_id)
         stripped = sql.strip().rstrip(";")
-        conn.execute(f"CREATE OR REPLACE TEMP VIEW {view_name} AS ({stripped})")
+        self._run_sql(f"CREATE OR REPLACE TEMP VIEW {view_name} AS ({stripped})")
         self._query_view_ids.append(query_id)
 
         total_rows = self._count_query_rows(query_id)
@@ -289,11 +329,17 @@ class DuckDBSession:
             "capped": capped,
         }
 
-    def list_tables(self) -> list[dict[str, Any]]:
-        return self._list_tables()
+    def list_tables(self, *, native_only: bool | None = None) -> list[dict[str, Any]]:
+        if native_only is None:
+            native_only = self.native_tables_only
+        return self._list_tables(native_only=native_only)
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
-        return self._describe_table(table_name)
+    def describe_table(
+        self, table_name: str, *, native_only: bool | None = None
+    ) -> dict[str, Any]:
+        if native_only is None:
+            native_only = self.native_tables_only
+        return self._describe_table(table_name, native_only=native_only)
 
     def sample_table(self, table_name: str, n: int = 10) -> dict[str, Any]:
         quoted = self._quote_table_ref(table_name)
@@ -306,9 +352,8 @@ class DuckDBSession:
         }
 
     def profile_table(self, table_name: str, sample_threshold: int = 100_000) -> dict[str, Any]:
-        conn = self._require_conn()
         quoted = self._quote_table_ref(table_name)
-        count_row = conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()
+        count_row = self._run_sql(f"SELECT COUNT(*) FROM {quoted}").fetchone()
         if count_row is None:
             raise DuckDBSessionError(f"Could not count rows for table: {table_name}")
         count = count_row[0]
@@ -322,7 +367,7 @@ class DuckDBSession:
                 f"USING SAMPLE {pct:.2f} PERCENT (bernoulli)"
             )
             sampled = True
-        result = conn.execute(sql)
+        result = self._run_sql(sql)
         headers = [col[0] for col in result.description]
         profile = [
             dict(zip(headers, row, strict=True)) for row in result.fetchall()
@@ -436,6 +481,28 @@ class DuckDBSession:
             raise DuckDBSessionError("No active database connection")
         return self.conn
 
+    def _run_sql(self, sql: str, parameters: list[Any] | None = None) -> Any:
+        conn = self._require_conn()
+        if self.query_timeout_sec is None:
+            if parameters is None:
+                return conn.execute(sql)
+            return conn.execute(sql, parameters)
+
+        timer: threading.Timer | None = None
+        try:
+            timer = threading.Timer(self.query_timeout_sec, conn.interrupt)
+            timer.start()
+            if parameters is None:
+                return conn.execute(sql)
+            return conn.execute(sql, parameters)
+        except duckdb.InterruptException as exc:
+            raise DuckDBSessionError(
+                f"Query timed out after {self.query_timeout_sec:g}s"
+            ) from exc
+        finally:
+            if timer is not None:
+                timer.cancel()
+
     def _close_connection(self) -> None:
         if self.conn is not None:
             self.conn.close()
@@ -451,9 +518,8 @@ class DuckDBSession:
         return f"__sqlnow_q_{query_id}"
 
     def _count_query_rows(self, query_id: str) -> int:
-        conn = self._require_conn()
         quoted = self._quote_ident(self._query_view_name(query_id))
-        row = conn.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()
+        row = self._run_sql(f"SELECT COUNT(*) FROM {quoted}").fetchone()
         if row is None:
             raise DuckDBSessionError(f"Could not count rows for query: {query_id}")
         return int(row[0])
@@ -461,10 +527,9 @@ class DuckDBSession:
     def _fetch_query_page(
         self, query_id: str, offset: int, limit: int
     ) -> dict[str, Any]:
-        conn = self._require_conn()
         view_name = self._query_view_name(query_id)
         quoted = self._quote_ident(view_name)
-        result = conn.execute(
+        result = self._run_sql(
             f"SELECT * FROM {quoted} LIMIT {int(limit)} OFFSET {int(offset)}"
         )
         if not result.description:
@@ -498,7 +563,7 @@ class DuckDBSession:
         if len(record_rows) < limit or next_offset >= MAX_ROWS:
             has_more = False
         else:
-            peek = conn.execute(
+            peek = self._run_sql(
                 f"SELECT 1 FROM {quoted} LIMIT 1 OFFSET {next_offset}"
             ).fetchone()
             has_more = peek is not None
@@ -642,11 +707,12 @@ class DuckDBSession:
         object_type = "VIEW" if mode == "view" else "TABLE"
         return f"CREATE OR REPLACE {object_type} {quoted} AS SELECT * FROM {reader}"
 
-    def _list_table_names(self) -> list[str]:
-        return [t["name"] for t in self._list_tables()]
+    def _list_table_names(self, *, native_only: bool = False) -> list[str]:
+        return [t["name"] for t in self._list_tables(native_only=native_only)]
 
-    def _list_tables(self) -> list[dict[str, Any]]:
+    def _list_tables(self, *, native_only: bool = False) -> list[dict[str, Any]]:
         conn = self._require_conn()
+        main_catalog = self.active_db.stem if self.active_db else None
         tables_sql = """
             SELECT table_catalog, table_schema, table_name
             FROM information_schema.tables
@@ -671,6 +737,8 @@ class DuckDBSession:
 
         results: list[dict[str, Any]] = []
         for catalog, schema, table in table_rows:
+            if native_only and main_catalog and catalog != main_catalog:
+                continue
             if not self._table_visible(catalog, schema, table):
                 continue
             display_name = self._display_table_name(catalog, schema, table)
@@ -681,12 +749,39 @@ class DuckDBSession:
             results.append({"name": display_name, "columns": columns})
         return results
 
-    def _describe_table(self, table_name: str) -> dict[str, Any]:
-        tables = self._list_tables()
+    def _describe_table(self, table_name: str, *, native_only: bool = False) -> dict[str, Any]:
+        tables = self._list_tables(native_only=native_only)
         match = next((t for t in tables if t["name"] == table_name), None)
         if match is None:
             raise DuckDBSessionError(f"Table not found: {table_name}")
         return match
+
+    def _reject_publish_attachments(self, db_path: Path) -> None:
+        sidecar = self._load_sidecar(db_path)
+        attachments = sidecar.get("attachments") or []
+        if attachments:
+            names = ", ".join(entry["name"] for entry in attachments)
+            sidecar_name = db_path.with_suffix(".db.json").name
+            raise DuckDBSessionError(
+                "Publish mode does not support attached databases; "
+                f"remove entries from {sidecar_name}: {names}"
+            )
+
+        main_catalog = db_path.stem
+        rows = self._run_sql(
+            """
+            SELECT database_name
+            FROM duckdb_databases()
+            WHERE database_name NOT IN ('system', 'temp', ?)
+            """,
+            [main_catalog],
+        ).fetchall()
+        if rows:
+            names = ", ".join(row[0] for row in rows)
+            raise DuckDBSessionError(
+                "Publish mode does not support attached databases; "
+                f"found attached catalog(s): {names}"
+            )
 
     def _table_visible(self, catalog: str, schema: str, table: str) -> bool:
         attachment = next((a for a in self.attachments if a["name"] == catalog), None)

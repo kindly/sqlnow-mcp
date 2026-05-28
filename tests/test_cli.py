@@ -182,3 +182,101 @@ def test_attach_file_from_home_default_allow_path(tmp_path: Path, monkeypatch) -
         ],
     )
     assert result.exit_code == 0, result.output
+
+
+def test_generate_metadata(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    con = duckdb.connect(str(data_dir / "gemlive.db"))
+    con.execute("CREATE TABLE plants AS SELECT 'operating' AS status")
+    con.close()
+
+    runner = CliRunner()
+    out_path = data_dir / "metadata.yaml"
+    result = runner.invoke(
+        cli,
+        [
+            "--data-dir",
+            str(data_dir),
+            "-d",
+            "gemlive",
+            "generate-metadata",
+            "-o",
+            str(out_path),
+            "--title",
+            "GEM Plants",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert out_path.is_file()
+    text = out_path.read_text(encoding="utf-8")
+    assert "title: GEM Plants" in text
+    assert "plants:" in text
+    assert "status:" in text
+
+
+def test_generate_metadata_excludes_attached_catalog(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    main_db = data_dir / "app.db"
+    ext_db = data_dir / "ext.db"
+    con = duckdb.connect(str(main_db))
+    con.execute("CREATE TABLE native_t AS SELECT 1 AS id")
+    con.close()
+    con = sqlite3.connect(str(ext_db))
+    con.execute("CREATE TABLE ext_t (id INT)")
+    con.close()
+
+    runner = CliRunner()
+    runner.invoke(
+        cli,
+        [
+            "--data-dir",
+            str(data_dir),
+            "--allow-external",
+            "-d",
+            "app",
+            "attach-database",
+            f"sqlite://{ext_db}",
+            "--name",
+            "ext",
+        ],
+    )
+
+    result = runner.invoke(
+        cli,
+        ["--data-dir", str(data_dir), "-d", "app", "generate-metadata"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "native_t:" in result.output
+    assert "ext.ext_t" not in result.output
+    assert "ext_t:" not in result.output
+
+
+def test_generate_stats_cli(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    con = duckdb.connect(str(data_dir / "gemlive.db"))
+    con.execute(
+        "CREATE TABLE plants AS SELECT * FROM (VALUES ('operating', 500.0)) t(status, capacity_mw)"
+    )
+    con.close()
+
+    runner = CliRunner()
+    out_path = data_dir / "stats.json"
+    result = runner.invoke(
+        cli,
+        [
+            "--data-dir",
+            str(data_dir),
+            "-d",
+            "gemlive",
+            "generate-stats",
+            "-o",
+            str(out_path),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["tables"]["plants"]["row_count"] == 1
+    assert "null_pct" in payload["tables"]["plants"]["columns"]["status"]
