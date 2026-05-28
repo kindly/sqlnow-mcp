@@ -3,10 +3,24 @@ name = "sqlnow-mcp"
 version = "0.1.0"
 description = "MCP server for DuckDB with interactive table viewer"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "David Raznick", email = "david.raznick@globalenergymonitor.org" }
 ]
 requires-python = ">=3.11"
+keywords = ["mcp", "duckdb", "sql", "llm", "claude", "cursor"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "click",
     "duckdb",
@@ -16,6 +30,11 @@ dependencies = [
     "pyyaml",
     "sqlglot",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kindly/sqlnow-mcp"
+Repository = "https://github.com/kindly/sqlnow-mcp"
+Issues = "https://github.com/kindly/sqlnow-mcp/issues"
 
 [project.scripts]
 sqlnow-mcp = "sqlnow_mcp:main"
