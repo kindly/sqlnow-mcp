@@ -98,7 +98,6 @@ export function TableApp() {
   const [sql, setSql] = useState<string | undefined>();
   const [sqlResultKey, setSqlResultKey] = useState<string>("");
   const [sqlVisible, setSqlVisible] = useState(false);
-  const [sqlEditing, setSqlEditing] = useState(false);
   const [rerunning, setRerunning] = useState(false);
 
   const gridColumns: GridColumn[] = useMemo(() => {
@@ -225,7 +224,6 @@ export function TableApp() {
       if (payload.sql) {
         setSql(payload.sql);
         setSqlResultKey(payload.query_id ?? payload.sql);
-        setSqlEditing(false);
       }
       showTable(cols, typeList, rows);
 
@@ -346,16 +344,9 @@ export function TableApp() {
         {sql && (
           <SqlControls
             visible={sqlVisible}
-            editing={sqlEditing}
             rerunning={rerunning}
             canRun={sql.trim().length > 0}
-            onToggle={() => {
-              setSqlVisible((v) => {
-                if (v) setSqlEditing(false);
-                return !v;
-              });
-            }}
-            onEditToggle={() => setSqlEditing((v) => !v)}
+            onToggle={() => setSqlVisible((v) => !v)}
             onRerun={() => void rerunQuery()}
           />
         )}
@@ -366,8 +357,8 @@ export function TableApp() {
         <SqlEditor
           key={sqlResultKey}
           sql={sql}
-          editing={sqlEditing}
           onSqlChange={setSql}
+          onRun={() => void rerunQuery()}
         />
       )}
       {error && (
